@@ -12,7 +12,7 @@ setup(
     packages=["tangods_brookssla"],
     install_requires=[
         "pytango",
-        "six",
+        "pyserial",
     ],
     url="https://github.com/MBI-Div-b/pytango-BrooksSLA",
     keywords=[

@@ -1,453 +1,272 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""
-Created on Tue Dec  6 15:18:18 2022
+"""Driver for Brooks S-protocol controllers.
 
-@author: TS
+Original driver authors: TS and Martin Hennecke.
 """
 
-""" Driver for Brooks s-protocol """
-import time
-import struct
 import logging
+import math
+import struct
+import threading
+import time
+
 import serial
-from six import b, indexbytes
 
 
-class Brooks(object):
-    __PressureUnits = {1: 'ln of H2O', 2: 'ln of Hg', 3: 'Ft of H2O', 6: 'PSI', 7: 'bar', 8: 'mbar', 11: 'Pa', 12: 'kPa', 13: 'Torr',
-                         14: 'std. atm.', 240: 'kg/cm2', 241: 'mTorr', 242: 'mm Hg', 243: 'gr/cm2', 244: 'cm of H2O'}
+logger = logging.getLogger(__name__)
 
+
+class _ResponseTimeout(OSError):
+    """No complete, valid matching frame arrived before the deadline."""
+
+
+class Brooks:
+    _READ_COMMANDS = frozenset((1, 11, 48, 50, 150, 159, 179, 190, 192, 222, 230, 235, 237))
+    _READ_ATTEMPTS = 3
+    _READ_RETRY_DELAY = 0.05
+
+    __PressureUnits = {
+        1: 'ln of H2O', 2: 'ln of Hg', 3: 'Ft of H2O', 6: 'PSI', 7: 'bar',
+        8: 'mbar', 11: 'Pa', 12: 'kPa', 13: 'Torr', 14: 'std. atm.',
+        240: 'kg/cm2', 241: 'mTorr', 242: 'mm Hg', 243: 'gr/cm2', 244: 'cm of H2O'
+    }
     __TemperatureUnits = {32: 'Celsius', 33: 'Fahrenheit', 34: 'Udefined', 35: 'Kelvin'}
+    __DensityUnits = {
+        91: 'g/cm3', 92: 'kg/cm3', 93: 'lb/gal', 94: 'lb/ft3',
+        95: 'g/ml', 96: 'kg/l', 97: 'g/l', 98: 'lb/in3'
+    }
 
-    __DensityUnits = {91: 'g/cm3', 92: 'kg/cm3', 93: 'lb/gal', 94: 'lb/ft3', 95: 'g/ml', 96: 'kg/l', 97: 'g/l', 98: 'lb/in3'}
-    
-    def Units(self, unitCode, parameter):
-        """ Convert unit code to unit """
-        try: 
-            unit = parameter[unitCode]
-        except NameError: 
-            unit = 'Undefined'
-        return unit
-                
-    
-    """ Driver for Brooks s-protocol """
     def __init__(self, device, port='/dev/ttyBrooks'):
-        self.ser = serial.Serial(port, 19200)
-        self.ser.parity = serial.PARITY_ODD
-        self.ser.bytesize = serial.EIGHTBITS
-        self.ser.stopbits = serial.STOPBITS_ONE
-        deviceid = self.comm('8280000000000b06'
-                             + self.pack(device[-8:]))
-        manufactor_code = '0a'
-        device_type = deviceid[12:14]
-        # print(device_type)
-        long_address = manufactor_code + device_type + deviceid[-6:]
-        self.long_address = long_address
-        # print(long_address)
+        tag = self.pack(device[-8:])
+        self._comm_lock = threading.Lock()
+        self.ser = serial.Serial(
+            port, 19200, parity=serial.PARITY_ODD, bytesize=serial.EIGHTBITS,
+            stopbits=serial.STOPBITS_ONE, timeout=1, write_timeout=1
+        )
+        try:
+            response = bytes.fromhex(self.comm('8280000000000b06' + tag))
+            if len(response) != 14 or response[2] != 254 or response[3] != 10:
+                raise IOError("Invalid device identification response")
+            # Retain the secondary-master addressing used by the original driver.
+            address = bytes([response[3], response[4]]) + response[-3:]
+            self.long_address = address.hex()
+        except (OSError, ValueError):
+            self.close()
+            raise
+
+    def Units(self, unitCode, parameter):
+        try:
+            return parameter[unitCode]
+        except KeyError as exc:
+            raise ValueError("Unknown unit code: {}".format(unitCode)) from exc
 
     def pack(self, input_string):
-        """ Turns a string in packed-ascii format """
-        #This function lacks basic error checking....
-        klaf = ''
-        for s in input_string:
-            klaf += bin((ord(s) % 128) % 64)[2:].zfill(6)
-        result = ''
-        for i in range(0, 6):
-            result = result + hex(int('' + klaf[i * 8:i * 8 + 8],
-                                      2))[2:].zfill(2)
-        return result
+        """Encode an eight-character tag as packed ASCII."""
+        if len(input_string) != 8 or any(not 32 <= ord(s) <= 95 for s in input_string):
+            raise ValueError("Device tag must contain eight ASCII characters in the range 32-95")
+        value = 0
+        for character in input_string:
+            value = (value << 6) | (ord(character) & 0x3f)
+        return value.to_bytes(6, 'big').hex()
 
     def crc(self, command):
-        """ Calculate crc value of command """
-        i = 0
-        while command[i:i + 2] == 'FF':
-            i += 2
-        command = command[i:]
-        n = len(command)
-        result = 0
-        for i in range(0, (n//2)):
-            byte_string = command[i*2:i*2+2]
-            byte = int(byte_string, 16)
-            result = byte ^ result
-        return hex(result)
+        data = bytes.fromhex(command)
+        data = data.lstrip(b'\xff')
+        checksum = 0
+        for value in data:
+            checksum ^= value
+        return hex(checksum)
 
     def comm(self, command):
-        """ Implements low-level details of the s-protocol """
-        check = str(self.crc(command))
-        check = check[2:].zfill(2)
-        final_com = 'FFFFFFFFFFFFFFFF' + command + check # minimum of 5 preamable cahracters "FF"
-        # print(final_com)
-        bin_comm = ''
-        for i in range(0, len(final_com) // 2):
-            bin_comm += chr(int(final_com[i * 2:i * 2 + 2], 16))
-        bin_comm += chr(0)
-        bytes_for_serial = b(bin_comm)
-        # print(bytes_for_serial)
-        error = 1
-        while (error > 0) and (error < 10):
-            self.ser.write(bytes_for_serial)
-            time.sleep(0.05)
-            s = self.ser.read(self.ser.inWaiting())
-            # print(s)
-            st = ''
-            for i in range(0, len(s)):
-                #char = hex(ord(s[i]))[2:].zfill(2)
-                #char = hex(s[i])[2:].zfill(2)
-                char = hex(indexbytes(s, i))[2:].zfill(2)
-                if not char.upper() == 'FF':
-                    st = st + char
-            # print("response:" + st)     
+        """Serialize complete request/reply transactions on the serial port."""
+        with self._comm_lock:
+            return self._comm(command)
+
+    def close(self):
+        with self._comm_lock:
+            self.ser.close()
+
+    def _comm(self, command):
+        """Retry only known read-only commands after a missing/invalid frame."""
+        request = bytes.fromhex(command)
+        if len(request) < 8 or request[0] != 0x82 or len(request) != 8 + request[7]:
+            raise ValueError("Invalid S-protocol request")
+        attempts = self._READ_ATTEMPTS if request[6] in self._READ_COMMANDS else 1
+        for attempt in range(1, attempts + 1):
             try:
-                # delimiter = st[0:2]
-                # address = st[2:12]
-                command = st[12:14]
-                byte_count = int(st[14:16], 16)
-                response = st[16:16 + 2 * byte_count]
-                error = 0
-            except ValueError:
-                error = error + 1
-                response = 'Error'
-        # print(response)        
+                return self._exchange(request)
+            except _ResponseTimeout:
+                if attempt == attempts:
+                    raise
+                logger.warning(
+                    "No valid reply to read-only command %d (attempt %d/%d); retrying",
+                    request[6], attempt, attempts
+                )
+                time.sleep(self._READ_RETRY_DELAY)
+
+    def _exchange(self, request):
+        """Receive one matching long frame; never retransmit a request here."""
+        message = b'\xff' * 8 + request + bytes([int(self.crc(request.hex()), 16)])
+        timeout = self.ser.timeout
+        if timeout is None or timeout <= 0:
+            raise ValueError("A positive serial response timeout is required")
+        self.ser.reset_input_buffer()
+        if self.ser.write(message) != len(message):
+            raise IOError("Incomplete serial write; command outcome is unknown")
+        deadline = time.monotonic() + timeout
+        buffer = bytearray()
+        received = bytearray()
+        error = "No complete matching response"
+        try:
+            while time.monotonic() < deadline:
+                self.ser.timeout = max(0, deadline - time.monotonic())
+                chunk = self.ser.read(max(1, self.ser.in_waiting))
+                received.extend(chunk)
+                buffer.extend(chunk)
+                while buffer:
+                    if buffer[0] not in (0x82, 0x86):
+                        del buffer[0]
+                        continue
+                    if len(buffer) < 8:
+                        break
+                    length = 9 + buffer[7]
+                    if len(buffer) < length:
+                        break
+                    reply = bytes(buffer[:length])
+                    del buffer[:length]
+                    if reply[0] == 0x82:
+                        continue
+                    if int(self.crc(reply.hex()), 16) != 0:
+                        error = "Response checksum mismatch"
+                        continue
+                    if reply[1:6] != request[1:6] or reply[6] != request[6]:
+                        error = "Response address or command mismatch"
+                        continue
+                    if reply[7] < 2:
+                        raise IOError("Missing response status bytes")
+                    if reply[8] != 0:
+                        raise IOError("Command {} failed with status 0x{:02x}".format(
+                            request[6], reply[8]
+                        ))
+                    return reply[8:-1].hex()
+            raise _ResponseTimeout("{} for command {}; TX={}; RX={}; command outcome may be unknown".format(
+                error, request[6], message.hex(), received.hex() or "<none>"
+            ))
+        finally:
+            self.ser.timeout = timeout
+
+    def _request(self, command, data=b'', size=None):
+        request = ('82' + self.long_address +
+                   bytes([command, len(data)]).hex() + data.hex())
+        try:
+            response = bytes.fromhex(self.comm(request))
+        except ValueError as exc:
+            raise IOError("Invalid response encoding for command {}".format(command)) from exc
+        if len(response) < 2 or response[0] != 0:
+            raise IOError("Invalid status for command {}".format(command))
+        if size is not None and len(response) != size + 2:
+            raise IOError("Invalid response length for command {}".format(command))
         return response
-    
-    def read_flow(self):
-        """ Read the current flow-rate #1"""
-        response = self.comm('82' + self.long_address + '0100')
-        try:  # TODO: This should be handled be re-sending command
-            status_code = response[0:4]
-            unit_code = int(response[4:6], 16)
-            flow_code = response[6:]
-            byte0 = chr(int(flow_code[0:2], 16))
-            byte1 = chr(int(flow_code[2:4], 16))
-            byte2 = chr(int(flow_code[4:6], 16))
-            byte3 = chr(int(flow_code[6:8], 16))
-            flow = struct.unpack('>f', b(byte0 + byte1 + byte2 + byte3)) # 'f' is IEEE 754 byte conversion same as BROOKS uses
-            value = flow[0]
-        except ValueError:
-            value = -1
-            unit_code = 171  # Satisfy assertion check, we know what is wrong
-#        assert unit_code == 171  # Flow unit should always be mL/min
-#	print('read flow: ' + value)
+
+    def _float(self, data):
+        value = struct.unpack('>f', data)[0]
+        if not math.isfinite(value):
+            raise IOError("Non-finite controller value")
         return value
-    
+
+    def read_flow(self):
+        """Read the current pressure/flow, command 1."""
+        response = self._request(1, size=5)
+        return self._float(response[3:])
+
     def read_AddTransmitterInfo(self):
-        """ Read additional transmitter status #48"""
-        response = self.comm('82' + self.long_address + '3000')
-        try:  # TODO: This should be handled be re-sending command
-            status_code = response[0:4]
-            status_byte0 = response[4:6]
-            status_byte1 = response[6:8]
-            status_byte2 = response[8:10]
-            status_byte3 = response[10:12]
-            
-        except ValueError:
-            status_byte1 = status_byte1 =  status_byte2 = status_byte3 = -1
-            
-        return status_byte0, status_byte1, status_byte2, status_byte3
+        response = self._request(48)
+        if len(response) < 6:
+            raise IOError("Incomplete additional transmitter status")
+        return tuple('{:02x}'.format(value) for value in response[2:6])
 
     def read_DynVarAssign(self):
-        """ Read the Dynamic Variable Assignments #50"""
-        response = self.comm('82' + self.long_address + '3200')
-        try:  # TODO: This should be handled be re-sending command
-            status_code = response[0:4]
-            prime_var = response[4:6]
-            sec_var = response[6:8]
-            tert_var = response[8:10]
-            quat_var = response[10:12]
-            
-        except ValueError:
-            prime_var = sec_var = tert_var = quat_var = -1
-            
-        return prime_var, sec_var, tert_var, quat_var
-    
-    # def read_full_range(self): #not implemented
-    #      """
-    #      Report the full range of the device
-    #      Apparantly this does not work for SLA-series...
-    #      """
-    #      response = self.comm('82' + self.long_address + '980101')#Command 152
-    #      # Double check what gas-selection code really means...
-    #      # currently 01 is used
-    #      # status_code = response[0:4]
-    #      unit_code = int(response[4:6], 16)
-    # #      assert unit_code == 171 #Flow controller should always be set to mL/min
+        response = self._request(50, size=4)
+        return tuple('{:02x}'.format(value) for value in response[2:])
 
-    #      flow_code = response[6:]
-    #      byte0 = chr(int(flow_code[0:2], 16))
-    #      byte1 = chr(int(flow_code[2:4], 16))
-    #      byte2 = chr(int(flow_code[4:6], 16))
-    #      byte3 = chr(int(flow_code[6:8], 16))
-    #      max_flow = struct.unpack('>f', byte0 + byte1 + byte2 + byte3)
-    #      return max_flow[0]
-    
     def read_ProcGas(self, gas_code):
-        """ Read the process gas type #150"""
-        response = self.comm('82' + self.long_address + '96010' + str(gas_code))
-        try:  # TODO: This should be handled be re-sending command
-            status_code = response[0:4]
-            gas_code = response[4:6]
-            gas_name = bytes.fromhex( response[6:] ).decode('utf-8')
-            
-        except ValueError:
-            gas_name = -1
-            
-        return gas_name
-    
+        response = self._request(150, bytes([gas_code]))
+        if len(response) < 3:
+            raise IOError("Incomplete process gas response")
+        return response[3:].decode('utf-8')
+
     def read_FullPressureRange(self, appl_select):
-        """ Read the full scale pressure range #159 """
-        response = self.comm('82' + self.long_address + '9F010' + str(appl_select))
-        try:  # TODO: This should be handled be re-sending command
-            status_code = response[0:4]
-            press_unit = int(response[4:6], 16)
-            full_press = int(response[6:], 16)
+        response = self._request(159, bytes([appl_select]), size=5)
+        return (self.Units(response[2], self.__PressureUnits),
+                int.from_bytes(response[3:], 'big'))
 
-        except ValueError:
-            press_unit = full_press = -1
-            
-        return self.Units(press_unit, self.__PressureUnits), full_press
-    
-    def read_CalibPressureRange(self):#, appl_select): #returned values don't make sense
-        """ Read the calibrated pressure range #179 """
-        response = self.comm('82' + self.long_address + 'B300')# + str(appl_select) )
-        try:  # TODO: This should be handled be re-sending command
-            status_code = response[0:4]
-            press_unit = response[4:6]
-            full_press = int(response[6:], 16)
-
-        except ValueError:
-            press_unit = full_press = -1
-            
-        return response#self.Units(press_unit, self.__PressureUnits), full_press
+    def read_CalibPressureRange(self):
+        return self._request(179).hex()
 
     def read_StandTempPress(self):
-        """ Read standard temperature and pressure #190 """
-        response = self.comm('82' + self.long_address + 'BE00' )
-        try:  # TODO: This should be handled be re-sending command
-            status_code = response[0:4]
-            
-            temp_unit = int(response[4:6], 16) # typically 35 = Kelvin
-            byte1 = chr(int(response[6:8], 16))
-            byte2 = chr(int(response[8:10], 16))
-            byte3 = chr(int(response[10:12], 16))
-            byte4 = chr(int(response[12:14], 16))
-            temp = struct.unpack('>f', b(byte1 + byte2 + byte3 + byte4)) # 'f' is IEEE 754 byte conversion same as BROOKS uses
-            
-            press_unit = int(response[14:16], 16) # typically 11 = Pascal
-            byte6 = chr(int(response[16:18], 16))
-            byte7 = chr(int(response[18:20], 16))
-            byte8 = chr(int(response[20:22], 16))
-            byte9 = chr(int(response[22:24], 16))
-            press = struct.unpack('>f', b(byte6 + byte7 + byte8 + byte9)) # 'f' is IEEE 754 byte conversion same as BROOKS uses
+        response = self._request(190, size=10)
+        return (self.Units(response[2], self.__TemperatureUnits),
+                (self._float(response[3:7]),),
+                self.Units(response[7], self.__PressureUnits),
+                (self._float(response[8:12]),))
 
-        except ValueError:
-            temp_unit = temp = press_unit = press = -1
-            
-        return  self.Units(temp_unit, self.__TemperatureUnits), temp, self.Units(press_unit, self.__PressureUnits), press  
-     
     def read_OpSettings(self):
-        """ Read operational settings pressure #192 """
-        response = self.comm('82' + self.long_address + 'C000' )
-        try:  # TODO: This should be handled be re-sending command
-            status_code = response[0:4]
-            press_appl = response[4:6]
-            press_unit = int(response[6:8], 16)
-            press_ref = response[8:10]
-            press_mode = response[10:12]
-            press_control = response[12:14]
-            
-            if response[2:4] == '14':
-                responseExt = self.comm('82' + self.long_address + '3000' )
-                print('Extra response #48: ' + responseExt[4:])
+        response = self._request(192, size=5)
+        return ('{:02x}'.format(response[2]), self.Units(response[3], self.__PressureUnits),
+                '{:02x}'.format(response[4]), '{:02x}'.format(response[5]),
+                '{:02x}'.format(response[6]))
 
-        except ValueError:
-            press_appl = press_unit = press_ref = press_mode = press_control = -1
-            
-        return press_appl, self.Units(press_unit, self.__PressureUnits), press_ref, press_mode, press_control
-    
-    
     def set_PressAppl(self, appl_select):
-        """ Set the pressure application #194 """
-        response = self.comm('82' + self.long_address + 'C2010' + str(appl_select) )
-        try:  # TODO: This should be handled be re-sending command
-            status_code = response[0:4]
-            press_appl = response[4:6]
+        response = self._request(194, bytes([appl_select]), size=1)
+        return response[2:].hex()
 
-        except ValueError:
-            press_appl = -1
-
-        return press_appl
-    
     def set_PressureUnit(self, unit_code):
-        """ Set the pressure unit #198 """
-        response = self.comm('82' + self.long_address + 'C601' + f'{unit_code:02x}' )
-        try:  # TODO: This should be handled be re-sending command
-            status_code = response[0:4]
-            press_unit = int(response[4:], 16)
-
-        except ValueError:
-            press_unit = -1
-
-        return  self.Units(press_unit, self.__PressureUnits)
-    
-#     def set_PressFlowMode(self, mode):# not implemented? Status code 4004
-#         """ Set pressure of flow control #199 """
-#         response = self.comm('82' + self.long_address + 'C7010' + str(mode) )
-#         try:  # TODO: This should be handled be re-sending command
-#             status_code = response[0:4]
-#             press_unit = response[4:]
-# 
-#         except ValueError:
-#             value = -1
-#             unit_code = 171  # Satisfy assertion check, we know what is wrong
-#  #        assert unit_code == 171  # Flow unit should always be mL/min
-#         return response
+        response = self._request(198, bytes([unit_code]), size=1)
+        return self.Units(response[2], self.__PressureUnits)
 
     def get_ValveRangeOffset(self):
-        """ Get the Valve range #222 """
-        response = self.comm('82' + self.long_address + 'DE00' )
-        try:  # TODO: This should be handled be re-sending command
-            status_code = response[0:4]
-            valve_range = response[4:10]
-            valve_offset = response[10:16]
+        response = self._request(222, size=6)
+        return response[2:5].hex(), response[5:8].hex()
 
-        except ValueError:
-            valve_status = -1
-
-        return valve_range, valve_offset
-    
-    
     def get_ValveStatus(self):
-        """ Set the pressure unit #230 """
-        response = self.comm('82' + self.long_address + 'E600' )
-        try:  # TODO: This should be handled be re-sending command
-            status_code = response[0:4]
-            valve_status = int(response[4:], 16)
+        response = self._request(230, size=1)
+        if response[2] not in (0, 1, 2, 3):
+            raise IOError("Invalid valve state: {}".format(response[2]))
+        return response[2]
 
-        except ValueError:
-            valve_status = -1
+    def set_ValveStatus(self, valve_status):
+        if valve_status not in (0, 1, 2):
+            raise ValueError("Valve override must be 0, 1 or 2")
+        response = self._request(231, bytes([valve_status]), size=1)
+        if response[2] != valve_status:
+            raise IOError("Valve override acknowledgement does not match request")
+        return response[2:].hex()
 
-        return valve_status
-    
-    def set_ValveStatus(self, valve_status ):
-        """ Set the pressure unit #231 """
-        response = self.comm('82' + self.long_address + 'E7010' + str(valve_status))
-        try:  # TODO: This should be handled be re-sending command
-            status_code = response[0:4]
-            valve_status = response[4:]
+    def _decode_setpoint(self, response):
+        if response[2] != 57:
+            raise IOError("Invalid setpoint percent unit")
+        return self._float(response[3:7]), self._float(response[8:12])
 
-        except ValueError:
-            valve_status = -1
-
-        return valve_status
-    
     def get_flow(self):
-        """ Get the setpoint of the flow #235 """
-        response = self.comm('82' + self.long_address + 'eb00' )
-        try:    # TODO: This should be handled be re-sending command
-            status_code = response[0:4]
-            byte1 = chr(int(response[6:8], 16))
-            byte2 = chr(int(response[8:10], 16))
-            byte3 = chr(int(response[10:12], 16))
-            byte4 = chr(int(response[12:14], 16))
-            flowPercent = struct.unpack('>f', b(byte1 + byte2 + byte3 + byte4)) # 'f' is IEEE 754 byte conversion same as BROOKS uses
-            
-            byte6 = chr(int(response[16:18], 16))
-            byte7 = chr(int(response[18:20], 16))
-            byte8 = chr(int(response[20:22], 16))
-            byte9 = chr(int(response[22:24], 16))
-            flow = struct.unpack('>f', b(byte6 + byte7 + byte8 + byte9)) # 'f' is IEEE 754 byte conversion same as BROOKS uses
-      
-        except ValueError:
-            flowPercent[0] = flow[0] = -1
-            
-        return flowPercent[0], flow[0]
-    
+        """Read both setpoint representations in one transaction, command 235."""
+        return self._decode_setpoint(self._request(235, size=10))
+
+    def _set_flow(self, unit, value):
+        if not math.isfinite(value):
+            raise ValueError("Setpoint must be finite")
+        response = self._request(236, bytes([unit]) + struct.pack('>f', value), size=10)
+        percent, selected = self._decode_setpoint(response)
+        return (response[:2].hex(), response[2], (percent,),
+                self.Units(response[7], self.__PressureUnits), selected)
+
     def set_flow_percent(self, flowrate):
-        """ Set the setpoint of the flow #236 """
-        ieee = struct.pack('>f', flowrate)
-        ieee_flowrate = ''
-        for i in range(0, 4):
-            ieee_flowrate += hex(ieee[i])[2:].zfill(2)
-        #0x39 = unit code for percent
-        #0xFA = unit code for 'same unit as flowrate measurement'
-        response = self.comm('82' + self.long_address + 'ec05' + '39' + ieee_flowrate)
-        status_code = response[0:4]
-        unit_code = int(response[4:6], 16)
-        byte1 = chr(int(response[6:8], 16))
-        byte2 = chr(int(response[8:10], 16))
-        byte3 = chr(int(response[10:12], 16))
-        byte4 = chr(int(response[12:14], 16))
-        setpointPercent = struct.unpack('>f', b(byte1 + byte2 + byte3 + byte4)) # 'f' is IEEE 754 byte conversion same as BROOKS uses
-        
-        setpointUnit = int(response[14:16], 16)
-        byte6 = chr(int(response[16:18], 16))
-        byte7 = chr(int(response[18:20], 16))
-        byte8 = chr(int(response[20:22], 16))
-        byte9 = chr(int(response[22:24], 16))
-        setpoint = struct.unpack('>f', b(byte6 + byte7 + byte8 + byte9)) # 'f' is IEEE 754 byte conversion same as BROOKS uses
+        return self._set_flow(57, flowrate)
 
-        return status_code, unit_code, setpointPercent, self.Units(setpointUnit, self.__PressureUnits), setpoint[0]
-    
     def set_flow_unit(self, flowrate):
-        """ Set the setpoint of the flow #236 """
-        ieee = struct.pack('>f', flowrate)
-        ieee_flowrate = ''
-        for i in range(0, 4):
-            ieee_flowrate += hex(ieee[i])[2:].zfill(2)
-        #0x39 = unit code for percent
-        #0xFA = unit code for 'same unit as flowrate measurement'
-        response = self.comm('82' + self.long_address + 'ec05' + 'FA' + ieee_flowrate)
-        status_code = response[0:4]
-        unit_code = int(response[4:6], 16)
-        byte1 = chr(int(response[6:8], 16))
-        byte2 = chr(int(response[8:10], 16))
-        byte3 = chr(int(response[10:12], 16))
-        byte4 = chr(int(response[12:14], 16))
-        setpointPercent = struct.unpack('>f', b(byte1 + byte2 + byte3 + byte4)) # 'f' is IEEE 754 byte conversion same as BROOKS uses
-        
-        setpointUnit = int(response[14:16], 16)
-        byte6 = chr(int(response[16:18], 16))
-        byte7 = chr(int(response[18:20], 16))
-        byte8 = chr(int(response[20:22], 16))
-        byte9 = chr(int(response[22:24], 16))
-        setpoint = struct.unpack('>f', b(byte6 + byte7 + byte8 + byte9)) # 'f' is IEEE 754 byte conversion same as BROOKS uses
-
-        return status_code, unit_code, setpointPercent, self.Units(setpointUnit, self.__PressureUnits), setpoint[0]
+        return self._set_flow(250, flowrate)
 
     def get_ValveRange(self):
-        """ Get the Valve range #237 """
-        response = self.comm('82' + self.long_address + 'ED00' )
-        try:  # TODO: This should be handled be re-sending command
-            status_code = response[0:4]
-            valve_range = int(response[4:], 16)
-
-        except ValueError:
-            valve_status = -1
-
-        return valve_range, valve_range/62500
-
-
-if __name__ == '__main__':
-    # BROOKS = Brooks('04101967')
-    BROOKS = Brooks('31700995')
-    # print(BROOKS.long_address)
-    # print("Flowrate: " + str(BROOKS.read_flow()) )
-    # print("Status Bytes (0, 1, 2, 3): " + str(BROOKS.read_AddTransmitterInfo()) )
-    # print("Dynamic Variables (1st, 2nd, 3rd, 4th): " + str(BROOKS.read_DynVarAssign()) )
-    # print('Process Gas: ' + str(BROOKS.read_ProcGas(1)) )
-    # print('Pressure range (unit, value): ' + str(BROOKS.read_FullPressureRange(2)) )
-    # print('Pressure range (unitCode, value): ' + str(BROOKS.read_CalibPressureRange(2)) )
-    # print('Standard values (TempUnit, Temp, PressureUnit, Pressure) ' + str(BROOKS.read_StandTempPress()) )
-    # print('Pressure Settings (Application, Code, Reference, Mode, Control): ' + str(BROOKS.read_OpSettings()) )
-    # print('Pressure Application: ' + str(BROOKS.set_PressAppl(2)) )
-    # print('Set Pressure Unit: ' + str(BROOKS.set_PressureUnit(8)) )
-    # print('Set Control Mode: ' + str(BROOKS.set_PressFlowMode(0)) ) # not implemented ?
-    # print('Valve Status: ' + str(BROOKS.get_ValveStatus()) )
-    # print('Valve Status: ' + str(BROOKS.set_ValveStatus(2)) )
-    # print('Get Setpoint: ' + str(BROOKS.get_flow()[1]) )
-    # print(BROOKS.set_flow(10))
-    # BROOKS.ser.close()
-    
-
-        
+        response = self._request(237, size=3)
+        valve_range = int.from_bytes(response[2:], 'big')
+        return valve_range, valve_range / 62500
